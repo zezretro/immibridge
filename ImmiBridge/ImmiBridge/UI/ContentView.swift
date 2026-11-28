@@ -512,6 +512,16 @@ private extension ContentView {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(Color.white.opacity(0.06), lineWidth: 1)
             }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Create an Immich album for each folder", isOn: $model.immichFolderAlbums)
+                    .toggleStyle(.switch)
+                    .disabled(model.isRunning)
+                Text("Album name is the folder a file is directly in: 2019/rome/day1 → “day1”. If that album already exists in Immich, files are added to it.")
+                    .font(.caption)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

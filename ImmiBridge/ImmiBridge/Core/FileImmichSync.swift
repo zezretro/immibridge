@@ -9,6 +9,10 @@ public struct FileImmichSyncOptions: Sendable {
     public var includeHiddenFiles: Bool
     public var followSymlinks: Bool
     public var dryRun: Bool
+    /// When true, every file is added to an Immich album named after its immediate parent
+    /// folder (`2019/rome/day1/x.jpg` → "day1"). An existing album with that exact name is
+    /// reused; otherwise one is created. Files already on the server are added too.
+    public var createFolderAlbums: Bool
 
     public init(
         sources: [URL],
@@ -17,7 +21,8 @@ public struct FileImmichSyncOptions: Sendable {
         requestTimeoutSeconds: TimeInterval,
         includeHiddenFiles: Bool = false,
         followSymlinks: Bool = false,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        createFolderAlbums: Bool = false
     ) {
         self.sources = sources
         self.immich = immich
@@ -26,6 +31,7 @@ public struct FileImmichSyncOptions: Sendable {
         self.includeHiddenFiles = includeHiddenFiles
         self.followSymlinks = followSymlinks
         self.dryRun = dryRun
+        self.createFolderAlbums = createFolderAlbums
     }
 }
 
@@ -177,6 +183,17 @@ public final class FileImmichSyncer {
         var replaced = 0
         var errors = 0
 
+        // Folder albums: album name → Immich asset ids, applied after the upload loop.
+        var albumAssetIds: [String: [String]] = [:]
+        var albumOrder: [String] = []
+        func noteAlbumMember(_ file: (root: URL, url: URL, relPath: String, createdAt: Date, modifiedAt: Date), assetId: String?) {
+            guard options.createFolderAlbums, let assetId, !assetId.isEmpty else { return }
+            let name = file.url.deletingLastPathComponent().lastPathComponent
+            guard !name.isEmpty, name != "/" else { return }
+            if albumAssetIds[name] == nil { albumOrder.append(name) }
+            albumAssetIds[name, default: []].append(assetId)
+        }
+
         for (idx, file) in files.enumerated() {
             if runState() == .cancelled { break }
             if runState() == .paused { break }
@@ -206,6 +223,11 @@ public final class FileImmichSyncer {
                 } else {
                     skipped += 1
                     progress(.message("Immich: exists, skipping upload (\(id))"))
+                    if options.createFolderAlbums, !options.dryRun {
+                        // v2 only (existingIds is empty on v3), where the deviceAssetId lookup is safe.
+                        let existingId = try? runSync({ try await client.getAssetIdByDeviceId(deviceId: immich.deviceId, deviceAssetId: id) })
+                        noteAlbumMember(file, assetId: existingId)
+                    }
                     continue
                 }
             }
@@ -234,6 +256,7 @@ public final class FileImmichSyncer {
                         try await client.bulkUploadCheck(items: [AssetBulkUploadCheckItem(checksum: sha1, id: id)])
                     }
                     if let first = results.first, first.action == "reject", first.reason == "duplicate" {
+                        noteAlbumMember(file, assetId: first.assetId)
                         skipped += 1
                         progress(.message("Immich: exists, skipping upload (\(id))"))
                         evictUbiquitousItemIfPossible(file.url)
@@ -253,7 +276,7 @@ public final class FileImmichSyncer {
                         "modifiedAt": iso8601String(file.modifiedAt),
                     ] as [String: Any]
                 ]]
-                _ = try runSync {
+                let uploadResult = try runSync {
                     try await client.uploadAsset(
                         fileURL: file.url,
                         sha1Hex: sha1Hex,
@@ -268,12 +291,23 @@ public final class FileImmichSyncer {
                         metadata: meta
                     )
                 }
+                // A "duplicate" status still carries the existing asset's id.
+                noteAlbumMember(file, assetId: uploadResult.id)
                 uploaded += 1
                 progress(.message("Immich: upload created (\(id))"))
                 evictUbiquitousItemIfPossible(file.url)
             } catch {
                 errors += 1
                 progress(.message("ERROR Immich: upload failed for file \(file.relPath): \(error)"))
+            }
+        }
+
+        if options.createFolderAlbums {
+            if options.dryRun {
+                let names = Set(files.map { $0.url.deletingLastPathComponent().lastPathComponent })
+                progress(.message("Dry run: would add files to \(names.count) folder album(s): \(names.sorted().joined(separator: ", "))"))
+            } else if runState() != .cancelled, !albumOrder.isEmpty {
+                errors += syncFolderAlbums(client: client, order: albumOrder, assetIdsByAlbum: albumAssetIds, progress: progress, runState: runState)
             }
         }
 
@@ -285,6 +319,70 @@ public final class FileImmichSyncer {
             errorCount: errors
         )
     }
+}
+
+/// Creates (or reuses, by exact name) one Immich album per folder name and adds the assets.
+/// Returns the number of errors encountered.
+private func syncFolderAlbums(
+    client: ImmichClient,
+    order: [String],
+    assetIdsByAlbum: [String: [String]],
+    progress: @escaping @Sendable (PhotoBackupProgress) -> Void,
+    runState: @escaping @Sendable () -> BackupRunState
+) -> Int {
+    var errors = 0
+    progress(.message("Immich: syncing folder albums…"))
+
+    var albumIdByName: [String: String] = [:]
+    do {
+        let existing = try runSync { try await client.listAlbums() }
+        for a in existing {
+            if let name = a.albumName, albumIdByName[name] == nil { albumIdByName[name] = a.id }
+        }
+    } catch {
+        progress(.message("ERROR Immich: could not list albums: \(error)"))
+        return 1
+    }
+
+    for name in order {
+        if runState() == .cancelled { break }
+        var seen = Set<String>()
+        let ids = (assetIdsByAlbum[name] ?? []).filter { seen.insert($0).inserted }
+        guard !ids.isEmpty else { continue }
+
+        let albumId: String
+        if let existingId = albumIdByName[name] {
+            albumId = existingId
+        } else {
+            do {
+                let created = try runSync { try await client.createAlbum(name: name) }
+                albumIdByName[name] = created.id
+                albumId = created.id
+                progress(.message("Immich: created album “\(name)”"))
+            } catch {
+                errors += 1
+                progress(.message("ERROR Immich: could not create album “\(name)”: \(error)"))
+                continue
+            }
+        }
+
+        var idx = 0
+        while idx < ids.count {
+            let batch = Array(ids[idx..<min(ids.count, idx + 500)])
+            do {
+                try runSync { try await client.addAssetsToAlbum(albumId: albumId, assetIds: batch) }
+            } catch {
+                errors += 1
+                progress(.message("ERROR Immich: could not add assets to album “\(name)”: \(error)"))
+                break
+            }
+            idx += 500
+        }
+        progress(.message("Immich: album “\(name)” ← \(ids.count) file(s)"))
+    }
+
+    progress(.message("Immich: folder album sync complete"))
+    return errors
 }
 
 private func iso8601String(_ date: Date) -> String {

@@ -153,6 +153,10 @@ final class PhotoBackupViewModel: ObservableObject {
     @Published var immichConnectionErrorMessage: String = ""
     @Published var showLocalNetworkPermissionNeeded: Bool = false
     @Published var immichSyncAlbums: Bool = false
+    /// Files source: put each uploaded file in an Immich album named after its immediate parent folder.
+    @Published var immichFolderAlbums: Bool = false {
+        didSet { defaults.set(immichFolderAlbums, forKey: "immichFolderAlbums") }
+    }
     @Published var immichUpdateChangedAssets: Bool = false
     @Published var immichSyncMetadata: Bool = true
     /// If true, overwrite existing Immich metadata; if false (default), only add missing metadata
@@ -262,6 +266,7 @@ final class PhotoBackupViewModel: ObservableObject {
             selectedAlbumIds = Set(ids)
         }
         immichSyncAlbums = defaults.bool(forKey: "immichSyncAlbums")
+        immichFolderAlbums = defaults.bool(forKey: "immichFolderAlbums")
         immichUpdateChangedAssets = defaults.bool(forKey: "immichUpdateChangedAssets")
 
         if let raw = defaults.string(forKey: "backupMode"),
@@ -769,7 +774,8 @@ final class PhotoBackupViewModel: ObservableObject {
         let timeoutValue = timeoutSeconds
         let sourceModeValue = sourceMode
         let immichUploadConfig = immichUpload
-        runningTask = Task.detached(priority: .userInitiated) { [exporter, photoOptions, folderExport, session, sessionToUse, runStateRef, managedTimeoutRef, customBookmarks, backupModeValue, dryRunValue, timeoutValue, sourceModeValue, immichUploadConfig, weak self] in
+        let folderAlbumsValue = immichFolderAlbums
+        runningTask = Task.detached(priority: .userInitiated) { [exporter, photoOptions, folderExport, session, sessionToUse, runStateRef, managedTimeoutRef, customBookmarks, backupModeValue, dryRunValue, timeoutValue, sourceModeValue, immichUploadConfig, folderAlbumsValue, weak self] in
             // Capture self once at the start for Swift 6 compatibility
             let weakSelf = self
 
@@ -876,7 +882,8 @@ final class PhotoBackupViewModel: ObservableObject {
                                 requestTimeoutSeconds: timeoutValue,
                                 includeHiddenFiles: false,
                                 followSymlinks: false,
-                                dryRun: dryRunValue
+                                dryRun: dryRunValue,
+                                createFolderAlbums: folderAlbumsValue
                             )
                             let r = syncer.run(
                                 options: fileImmich,
