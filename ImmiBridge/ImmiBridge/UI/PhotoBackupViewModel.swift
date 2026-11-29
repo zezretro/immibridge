@@ -166,7 +166,25 @@ final class PhotoBackupViewModel: ObservableObject {
     @Published private(set) var photosConnectionText: String = "Checking…"
     @Published var shouldShowSetupWizard: Bool = false
 
-    @Published private(set) var isRunning: Bool = false
+    @Published private(set) var isRunning: Bool = false {
+        didSet {
+            guard isRunning != oldValue else { return }
+            if isRunning {
+                // Keep the Mac from idle-sleeping mid-backup (sleep drops in-flight uploads).
+                // The display may still sleep; a lid close or manual Sleep still sleeps.
+                sleepActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.idleSystemSleepDisabled, .userInitiated],
+                    reason: "ImmiBridge backup in progress"
+                )
+            } else if let activity = sleepActivity {
+                ProcessInfo.processInfo.endActivity(activity)
+                sleepActivity = nil
+            }
+        }
+    }
+    private var sleepActivity: NSObjectProtocol?
+    /// Text file listing the files that failed in the last folder upload, if any.
+    @Published private(set) var failedFilesListURL: URL?
     @Published private(set) var statusText: String = "Idle"
     @Published private(set) var progressValue: Double = 0
     @Published private(set) var progressTotal: Double = 0
@@ -775,7 +793,8 @@ final class PhotoBackupViewModel: ObservableObject {
         let sourceModeValue = sourceMode
         let immichUploadConfig = immichUpload
         let folderAlbumsValue = immichFolderAlbums
-        runningTask = Task.detached(priority: .userInitiated) { [exporter, photoOptions, folderExport, session, sessionToUse, runStateRef, managedTimeoutRef, customBookmarks, backupModeValue, dryRunValue, timeoutValue, sourceModeValue, immichUploadConfig, folderAlbumsValue, weak self] in
+        failedFilesListURL = nil
+        runningTask = Task.detached(priority: .userInitiated) { [exporter, photoOptions, folderExport, session, sessionToUse, runStateRef, managedTimeoutRef, customBookmarks, backupModeValue, dryRunValue, timeoutValue, sourceModeValue, immichUploadConfig, folderAlbumsValue, failedUploadsDir, weak self] in
             // Capture self once at the start for Swift 6 compatibility
             let weakSelf = self
 
@@ -894,8 +913,22 @@ final class PhotoBackupViewModel: ObservableObject {
                                     runStateRef.load()
                                 }
                             )
+                            var failedListURL: URL?
+                            if !r.failures.isEmpty {
+                                let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                                let url = failedUploadsDir.appendingPathComponent("failed-files-\(stamp).txt")
+                                let text = "# \(r.failures.count) failure(s). Re-run the same import to retry; files already in Immich are skipped.\n# path<TAB>reason\n" + r.failures.joined(separator: "\n") + "\n"
+                                if (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil {
+                                    failedListURL = url
+                                }
+                            }
+                            let failedListURLConst = failedListURL
                             Task { @MainActor in
                                 weakSelf?.appendLog("Immich Files: uploaded \(r.uploadedFiles), skipped \(r.skippedExisting), replaced \(r.replacedFiles), errors \(r.errorCount)")
+                                if let failedListURLConst {
+                                    weakSelf?.failedFilesListURL = failedListURLConst
+                                    weakSelf?.appendLog("Immich Files: list of \(r.failures.count) failure(s) saved to \(failedListURLConst.path)")
+                                }
                                 if r.replacedFiles > 0 {
                                     weakSelf?.replacedCount += r.replacedFiles
                                 }
@@ -1454,6 +1487,11 @@ final class PhotoBackupViewModel: ObservableObject {
         guard let dir else { return 0 }
         guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return 0 }
         return urls.filter { $0.lastPathComponent.hasPrefix("failed-upload-") && $0.pathExtension == "json" }.count
+    }
+
+    func revealFailedFilesList() {
+        guard let url = failedFilesListURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     func openFailedUploadsFolder() {

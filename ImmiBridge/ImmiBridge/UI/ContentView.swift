@@ -1084,6 +1084,11 @@ private struct ErrorsSheetView: View {
                 Button("Copy") {
                     model.copyErrorsToClipboard()
                 }
+                if model.failedFilesListURL != nil {
+                    Button("Show Failed Files List") {
+                        model.revealFailedFilesList()
+                    }
+                }
                 Button("Open Failed Uploads Log") {
                     model.openFailedUploadsFolder()
                 }

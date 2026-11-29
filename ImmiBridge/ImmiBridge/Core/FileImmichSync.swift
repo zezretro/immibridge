@@ -41,13 +41,16 @@ public struct FileImmichSyncResult: Sendable {
     public var skippedExisting: Int
     public var replacedFiles: Int
     public var errorCount: Int
+    /// One line per error: what failed (full file path, or album name) and why.
+    public var failures: [String]
 
-    public init(scannedFiles: Int, uploadedFiles: Int, skippedExisting: Int, replacedFiles: Int, errorCount: Int) {
+    public init(scannedFiles: Int, uploadedFiles: Int, skippedExisting: Int, replacedFiles: Int, errorCount: Int, failures: [String] = []) {
         self.scannedFiles = scannedFiles
         self.uploadedFiles = uploadedFiles
         self.skippedExisting = skippedExisting
         self.replacedFiles = replacedFiles
         self.errorCount = errorCount
+        self.failures = failures
     }
 }
 
@@ -182,6 +185,7 @@ public final class FileImmichSyncer {
         var skipped = 0
         var replaced = 0
         var errors = 0
+        var failures: [String] = []
 
         // Folder albums: album name → Immich asset ids, applied after the upload loop.
         var albumAssetIds: [String: [String]] = [:]
@@ -217,6 +221,7 @@ public final class FileImmichSyncer {
                         }
                     } catch {
                         errors += 1
+                        failures.append("\(file.url.path)\treplace failed: \(error.localizedDescription)")
                         progress(.message("ERROR Immich: failed to replace existing file \(file.relPath): \(error)"))
                         continue
                     }
@@ -298,6 +303,7 @@ public final class FileImmichSyncer {
                 evictUbiquitousItemIfPossible(file.url)
             } catch {
                 errors += 1
+                failures.append("\(file.url.path)\tupload failed: \(error.localizedDescription)")
                 progress(.message("ERROR Immich: upload failed for file \(file.relPath): \(error)"))
             }
         }
@@ -307,7 +313,9 @@ public final class FileImmichSyncer {
                 let names = Set(files.map { $0.url.deletingLastPathComponent().lastPathComponent })
                 progress(.message("Dry run: would add files to \(names.count) folder album(s): \(names.sorted().joined(separator: ", "))"))
             } else if runState() != .cancelled, !albumOrder.isEmpty {
-                errors += syncFolderAlbums(client: client, order: albumOrder, assetIdsByAlbum: albumAssetIds, progress: progress, runState: runState)
+                let albumFailures = syncFolderAlbums(client: client, order: albumOrder, assetIdsByAlbum: albumAssetIds, progress: progress, runState: runState)
+                errors += albumFailures.count
+                failures += albumFailures
             }
         }
 
@@ -316,21 +324,22 @@ public final class FileImmichSyncer {
             uploadedFiles: uploaded,
             skippedExisting: skipped,
             replacedFiles: replaced,
-            errorCount: errors
+            errorCount: errors,
+            failures: failures
         )
     }
 }
 
 /// Creates (or reuses, by exact name) one Immich album per folder name and adds the assets.
-/// Returns the number of errors encountered.
+/// Returns one failure line per error encountered.
 private func syncFolderAlbums(
     client: ImmichClient,
     order: [String],
     assetIdsByAlbum: [String: [String]],
     progress: @escaping @Sendable (PhotoBackupProgress) -> Void,
     runState: @escaping @Sendable () -> BackupRunState
-) -> Int {
-    var errors = 0
+) -> [String] {
+    var failures: [String] = []
     progress(.message("Immich: syncing folder albums…"))
 
     var albumIdByName: [String: String] = [:]
@@ -341,7 +350,7 @@ private func syncFolderAlbums(
         }
     } catch {
         progress(.message("ERROR Immich: could not list albums: \(error)"))
-        return 1
+        return ["(all folder albums)\tcould not list albums: \(error.localizedDescription)"]
     }
 
     for name in order {
@@ -360,7 +369,7 @@ private func syncFolderAlbums(
                 albumId = created.id
                 progress(.message("Immich: created album “\(name)”"))
             } catch {
-                errors += 1
+                failures.append("album “\(name)”\tcould not create album: \(error.localizedDescription)")
                 progress(.message("ERROR Immich: could not create album “\(name)”: \(error)"))
                 continue
             }
@@ -372,7 +381,7 @@ private func syncFolderAlbums(
             do {
                 try runSync { try await client.addAssetsToAlbum(albumId: albumId, assetIds: batch) }
             } catch {
-                errors += 1
+                failures.append("album “\(name)”\tcould not add \(ids.count - idx) file(s): \(error.localizedDescription)")
                 progress(.message("ERROR Immich: could not add assets to album “\(name)”: \(error)"))
                 break
             }
@@ -382,7 +391,7 @@ private func syncFolderAlbums(
     }
 
     progress(.message("Immich: folder album sync complete"))
-    return errors
+    return failures
 }
 
 private func iso8601String(_ date: Date) -> String {
